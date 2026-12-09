@@ -204,6 +204,31 @@ export!(TomlParser);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn compliance_process(source: &str) -> String {
+        TomlParser::process(source.to_string(), "toml".to_string(), String::new())
+    }
+
+    fn compliance_detect(filename: &str, content: &str) -> String {
+        TomlParser::detect_language(filename.to_string(), content.to_string())
+    }
+
+    intentumdiff_plugin_sdk::plugin_compliance_tests! {
+        process: compliance_process,
+        detect_fn: compliance_detect,
+        detect_cases: [
+            ("config.toml", "", "toml"),
+            ("notes.unrecognised-extension", "", ""),
+        ],
+        grammar_id: "toml",
+        language_ids: ["toml"],
+        samples: [
+            &TomlParser::example("toml".to_string()).old,
+            &TomlParser::example("toml".to_string()).new,
+        ],
+        exported_grammar_id: TomlParser::grammar_id,
+        exported_language_ids: TomlParser::language_ids,
+    }
     use intentumdiff_plugin_sdk::tree::SemanticNode;
 
     fn labels_by_type(node: &SemanticNode, node_type: &str, out: &mut Vec<String>) {
