@@ -12,6 +12,7 @@ crate-type = ["cdylib"]
 [dependencies]
 intentumdiff-plugin-sdk = { git = "https://github.com/buchochelliq-labs/intentumdiff-plugin-sdk", tag = "v0.0.3-beta.1", features = ["ts-convert"] }
 serde_json = "1"
+toml = { version = "1.2", default-features = false, features = ["parse", "std"] }
 tree-sitter = "0.25"
 tree-sitter-toml-ng = "0.7"
 wit-bindgen = { version = "0.57", default-features = false, features = ["std", "macros"] }

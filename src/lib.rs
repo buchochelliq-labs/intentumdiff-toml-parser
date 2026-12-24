@@ -6,7 +6,7 @@
 use intentumdiff_plugin_sdk::{
     cst::CstNode,
     ts_convert::{convert_semantic, node_to_cst},
-    tree::SemanticNodeBuilder,
+    tree::{SemanticNode, SemanticNodeBuilder},
 };
 
 wit_bindgen::generate!({
@@ -125,7 +125,50 @@ fn label_for(node: &CstNode) -> String {
     }
 }
 
-fn parse_source(source: &str) -> Result<CstNode, String> {
+/// Row and byte column of a byte offset.
+fn position(source: &str, offset: usize) -> (u32, u32) {
+    let before = &source.as_bytes()[..offset.min(source.len())];
+    let line_start = before.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
+    let row = before.iter().filter(|&&b| b == b'\n').count();
+    (row as u32, (before.len() - line_start) as u32)
+}
+
+/// Where the grammar skipped or invented text, as a byte range. Spaces after a `\` that ends a
+/// line of a string are valid TOML the grammar does not know; the string keeps its text.
+fn first_lost_text(node: tree_sitter::Node<'_>) -> Option<std::ops::Range<usize>> {
+    if node.is_missing() || node.is_error() {
+        let in_string = node.parent().is_some_and(|parent| parent.kind() == "string");
+        return (node.is_missing() || !in_string).then(|| node.byte_range());
+    }
+    if !node.has_error() {
+        return None;
+    }
+    let mut cursor = node.walk();
+    let children: Vec<_> = node.children(&mut cursor).collect();
+    children.into_iter().find_map(first_lost_text)
+}
+
+/// The tree of a file that could not be read: only an ERROR node. The host then uses its
+/// explicit source fallback, instead of comparing a tree with text missing from it.
+fn unreadable(source: &str, message: &str, at: std::ops::Range<usize>) -> SemanticNode {
+    let (start, end) = (position(source, at.start), position(source, at.end));
+    let error =
+        SemanticNodeBuilder::new("0.0", "ERROR", message, start.0, start.1, end.0, end.1, "")
+            .build();
+    let end = position(source, source.len());
+    SemanticNodeBuilder::new("0", "document", LANGUAGE_ID, 0, 0, end.0, end.1, "")
+        .children(vec![error])
+        .build()
+}
+
+/// The syntax tree, or the reason the file is not valid TOML. The grammar accepts files that
+/// break rules it cannot express, such as a key set twice or a 13th month, so a TOML reader
+/// decides what is valid.
+fn parse_source(source: &str) -> Result<Result<CstNode, SemanticNode>, String> {
+    if let Err(error) = toml::de::DeTable::parse(source) {
+        let at = error.span().unwrap_or(0..source.len());
+        return Ok(Err(unreadable(source, error.message(), at)));
+    }
     let mut parser = tree_sitter::Parser::new();
     let lang = tree_sitter_toml_ng::LANGUAGE.into();
     parser
@@ -134,12 +177,16 @@ fn parse_source(source: &str) -> Result<CstNode, String> {
     let tree = parser
         .parse(source, None)
         .ok_or_else(|| "tree-sitter failed to parse TOML".to_string())?;
-    Ok(node_to_cst(tree.root_node(), source.as_bytes()))
+    if let Some(at) = first_lost_text(tree.root_node()) {
+        return Ok(Err(unreadable(source, "unparsed TOML", at)));
+    }
+    Ok(Ok(node_to_cst(tree.root_node(), source.as_bytes())))
 }
 
 fn process_impl(source: &str) -> String {
     let cst = match parse_source(source) {
-        Ok(cst) => cst,
+        Ok(Ok(cst)) => cst,
+        Ok(Err(unreadable)) => return serde_json::to_string(&unreadable).unwrap_or_default(),
         Err(err) => return format!(r#"{{"error":"{}"}}"#, err),
     };
     let mut memo = std::collections::HashMap::new();
@@ -229,7 +276,6 @@ mod tests {
         exported_grammar_id: TomlParser::grammar_id,
         exported_language_ids: TomlParser::language_ids,
     }
-    use intentumdiff_plugin_sdk::tree::SemanticNode;
 
     fn labels_by_type(node: &SemanticNode, node_type: &str, out: &mut Vec<String>) {
         if node.node_type == node_type {
@@ -284,6 +330,45 @@ mod tests {
             elements,
             vec!["replicas".to_string(), "replicas".to_string()],
             "elements: {elements:?}"
+        );
+    }
+
+    /// core#383: a tree with text missing from it must not look like a full reading.
+    #[test]
+    fn invalid_toml_reaches_the_host_as_a_parse_error() {
+        let error = |source: &str| {
+            let root: SemanticNode = serde_json::from_str(&process_impl(source)).unwrap();
+            root.children
+                .into_iter()
+                .find(|child| child.node_type == "ERROR")
+                .map(|e| (e.position.start_line, e.position.start_col))
+        };
+        for (invalid, at) in [
+            ("a = 1\nb = [1,,2]\n", (1, 7)),
+            ("a = 1\nb = \n", (1, 4)),
+            ("a = 1\na = 2\n", (1, 0)),
+            ("d = 2026-13-01\n", (0, 4)),
+        ] {
+            assert_eq!(error(invalid), Some(at), "{invalid:?}");
+        }
+        for valid in [
+            DEFAULT_NEW,
+            "",
+            "# note\n",
+            "a = [\n  1, # one\n  2,\n]\n",
+            "a = { b = 1 }\n[x.y]\nz = 2026-12-01\n",
+            "a = \"\"\"one \\  \n  two\"\"\"\n",
+        ] {
+            assert_eq!(error(valid), None, "{valid:?}");
+        }
+        // The string above still shows an edit.
+        let hash = |source: &str| {
+            let root: SemanticNode = serde_json::from_str(&process_impl(source)).unwrap();
+            root.structural_hash
+        };
+        assert_ne!(
+            hash("a = \"\"\"one \\  \n  two\"\"\"\n"),
+            hash("a = \"\"\"one \\  \n  six\"\"\"\n")
         );
     }
 }
