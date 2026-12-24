@@ -6,7 +6,7 @@
 use intentumdiff_plugin_sdk::{
     cst::CstNode,
     ts_convert::{convert_semantic, node_to_cst},
-    tree::{SemanticNode, SemanticNodeBuilder},
+    tree::SemanticNodeBuilder,
 };
 
 wit_bindgen::generate!({
@@ -125,20 +125,12 @@ fn label_for(node: &CstNode) -> String {
     }
 }
 
-/// Row and byte column of a byte offset.
-fn position(source: &str, offset: usize) -> (u32, u32) {
-    let before = &source.as_bytes()[..offset.min(source.len())];
-    let line_start = before.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
-    let row = before.iter().filter(|&&b| b == b'\n').count();
-    (row as u32, (before.len() - line_start) as u32)
-}
-
-/// Where the grammar skipped or invented text, as a byte range. Spaces after a `\` that ends a
+/// Where the grammar skipped or invented text, as a byte offset. Spaces after a `\` that ends a
 /// line of a string are valid TOML the grammar does not know; the string keeps its text.
-fn first_lost_text(node: tree_sitter::Node<'_>) -> Option<std::ops::Range<usize>> {
+fn first_lost_text(node: tree_sitter::Node<'_>) -> Option<usize> {
     if node.is_missing() || node.is_error() {
         let in_string = node.parent().is_some_and(|parent| parent.kind() == "string");
-        return (node.is_missing() || !in_string).then(|| node.byte_range());
+        return (node.is_missing() || !in_string).then(|| node.start_byte());
     }
     if !node.has_error() {
         return None;
@@ -148,26 +140,20 @@ fn first_lost_text(node: tree_sitter::Node<'_>) -> Option<std::ops::Range<usize>
     children.into_iter().find_map(first_lost_text)
 }
 
-/// The tree of a file that could not be read: only an ERROR node. The host then uses its
-/// explicit source fallback, instead of comparing a tree with text missing from it.
-fn unreadable(source: &str, message: &str, at: std::ops::Range<usize>) -> SemanticNode {
-    let (start, end) = (position(source, at.start), position(source, at.end));
-    let error =
-        SemanticNodeBuilder::new("0.0", "ERROR", message, start.0, start.1, end.0, end.1, "")
-            .build();
-    let end = position(source, source.len());
-    SemanticNodeBuilder::new("0", "document", LANGUAGE_ID, 0, 0, end.0, end.1, "")
-        .children(vec![error])
-        .build()
+/// A parse failure, with the line it is on.
+fn invalid(source: &str, offset: usize, message: &str) -> String {
+    let before = &source.as_bytes()[..offset.min(source.len())];
+    let line = before.iter().filter(|&&b| b == b'\n').count() + 1;
+    format!("Invalid TOML on line {line}: {message}")
 }
 
 /// The syntax tree, or the reason the file is not valid TOML. The grammar accepts files that
 /// break rules it cannot express, such as a key set twice or a 13th month, so a TOML reader
 /// decides what is valid.
-fn parse_source(source: &str) -> Result<Result<CstNode, SemanticNode>, String> {
+fn parse_source(source: &str) -> Result<CstNode, String> {
     if let Err(error) = toml::de::DeTable::parse(source) {
-        let at = error.span().unwrap_or(0..source.len());
-        return Ok(Err(unreadable(source, error.message(), at)));
+        let at = error.span().map_or(0, |span| span.start);
+        return Err(invalid(source, at, error.message()));
     }
     let mut parser = tree_sitter::Parser::new();
     let lang = tree_sitter_toml_ng::LANGUAGE.into();
@@ -178,16 +164,16 @@ fn parse_source(source: &str) -> Result<Result<CstNode, SemanticNode>, String> {
         .parse(source, None)
         .ok_or_else(|| "tree-sitter failed to parse TOML".to_string())?;
     if let Some(at) = first_lost_text(tree.root_node()) {
-        return Ok(Err(unreadable(source, "unparsed TOML", at)));
+        return Err(invalid(source, at, "unparsed text"));
     }
-    Ok(Ok(node_to_cst(tree.root_node(), source.as_bytes())))
+    Ok(node_to_cst(tree.root_node(), source.as_bytes()))
 }
 
 fn process_impl(source: &str) -> String {
     let cst = match parse_source(source) {
-        Ok(Ok(cst)) => cst,
-        Ok(Err(unreadable)) => return serde_json::to_string(&unreadable).unwrap_or_default(),
-        Err(err) => return format!(r#"{{"error":"{}"}}"#, err),
+        Ok(cst) => cst,
+        // The message can quote the file, so it has to be escaped.
+        Err(err) => return serde_json::json!({ "error": err }).to_string(),
     };
     let mut memo = std::collections::HashMap::new();
     let node = convert_semantic(&cst, "0", &mut memo, &is_semantic, &label_for).unwrap_or_else(|| {
@@ -251,6 +237,7 @@ export!(TomlParser);
 #[cfg(test)]
 mod tests {
     use super::*;
+    use intentumdiff_plugin_sdk::tree::SemanticNode;
 
     fn compliance_process(source: &str) -> String {
         TomlParser::process(source.to_string(), "toml".to_string(), String::new())
@@ -337,19 +324,19 @@ mod tests {
     #[test]
     fn invalid_toml_reaches_the_host_as_a_parse_error() {
         let error = |source: &str| {
-            let root: SemanticNode = serde_json::from_str(&process_impl(source)).unwrap();
-            root.children
-                .into_iter()
-                .find(|child| child.node_type == "ERROR")
-                .map(|e| (e.position.start_line, e.position.start_col))
+            let output: serde_json::Value = serde_json::from_str(&process_impl(source)).unwrap();
+            output["error"].as_str().map(str::to_string)
         };
-        for (invalid, at) in [
-            ("a = 1\nb = [1,,2]\n", (1, 7)),
-            ("a = 1\nb = \n", (1, 4)),
-            ("a = 1\na = 2\n", (1, 0)),
-            ("d = 2026-13-01\n", (0, 4)),
+        for (invalid, line) in [
+            ("a = 1\nb = [1,,2]\n", 2),
+            ("a = 1\nb = \n", 2),
+            ("a = 1\na = 2\n", 2),
+            ("d = 2026-13-01\n", 1),
+            ("a = \"\\q\"\n", 1),
         ] {
-            assert_eq!(error(invalid), Some(at), "{invalid:?}");
+            let message = error(invalid).unwrap_or_default();
+            let start = format!("Invalid TOML on line {line}: ");
+            assert!(message.starts_with(&start), "{invalid:?}: {message}");
         }
         for valid in [
             DEFAULT_NEW,
