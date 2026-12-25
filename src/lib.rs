@@ -125,7 +125,36 @@ fn label_for(node: &CstNode) -> String {
     }
 }
 
+/// Where the grammar skipped or invented text, as a byte offset. Spaces after a `\` that ends a
+/// line of a string are valid TOML the grammar does not know; the string keeps its text.
+fn first_lost_text(node: tree_sitter::Node<'_>) -> Option<usize> {
+    if node.is_missing() || node.is_error() {
+        let in_string = node.parent().is_some_and(|parent| parent.kind() == "string");
+        return (node.is_missing() || !in_string).then(|| node.start_byte());
+    }
+    if !node.has_error() {
+        return None;
+    }
+    let mut cursor = node.walk();
+    let children: Vec<_> = node.children(&mut cursor).collect();
+    children.into_iter().find_map(first_lost_text)
+}
+
+/// A parse failure, with the line it is on.
+fn invalid(source: &str, offset: usize, message: &str) -> String {
+    let before = &source.as_bytes()[..offset.min(source.len())];
+    let line = before.iter().filter(|&&b| b == b'\n').count() + 1;
+    format!("Invalid TOML on line {line}: {message}")
+}
+
+/// The syntax tree, or the reason the file is not valid TOML. The grammar accepts files that
+/// break rules it cannot express, such as a key set twice or a 13th month, so a TOML reader
+/// decides what is valid.
 fn parse_source(source: &str) -> Result<CstNode, String> {
+    if let Err(error) = toml::de::DeTable::parse(source) {
+        let at = error.span().map_or(0, |span| span.start);
+        return Err(invalid(source, at, error.message()));
+    }
     let mut parser = tree_sitter::Parser::new();
     let lang = tree_sitter_toml_ng::LANGUAGE.into();
     parser
@@ -134,13 +163,17 @@ fn parse_source(source: &str) -> Result<CstNode, String> {
     let tree = parser
         .parse(source, None)
         .ok_or_else(|| "tree-sitter failed to parse TOML".to_string())?;
+    if let Some(at) = first_lost_text(tree.root_node()) {
+        return Err(invalid(source, at, "unparsed text"));
+    }
     Ok(node_to_cst(tree.root_node(), source.as_bytes()))
 }
 
 fn process_impl(source: &str) -> String {
     let cst = match parse_source(source) {
         Ok(cst) => cst,
-        Err(err) => return format!(r#"{{"error":"{}"}}"#, err),
+        // The message can quote the file, so it has to be escaped.
+        Err(err) => return serde_json::json!({ "error": err }).to_string(),
     };
     let mut memo = std::collections::HashMap::new();
     let node = convert_semantic(&cst, "0", &mut memo, &is_semantic, &label_for).unwrap_or_else(|| {
@@ -204,6 +237,7 @@ export!(TomlParser);
 #[cfg(test)]
 mod tests {
     use super::*;
+    use intentumdiff_plugin_sdk::tree::SemanticNode;
 
     fn compliance_process(source: &str) -> String {
         TomlParser::process(source.to_string(), "toml".to_string(), String::new())
@@ -229,7 +263,6 @@ mod tests {
         exported_grammar_id: TomlParser::grammar_id,
         exported_language_ids: TomlParser::language_ids,
     }
-    use intentumdiff_plugin_sdk::tree::SemanticNode;
 
     fn labels_by_type(node: &SemanticNode, node_type: &str, out: &mut Vec<String>) {
         if node.node_type == node_type {
@@ -284,6 +317,45 @@ mod tests {
             elements,
             vec!["replicas".to_string(), "replicas".to_string()],
             "elements: {elements:?}"
+        );
+    }
+
+    /// core#383: a tree with text missing from it must not look like a full reading.
+    #[test]
+    fn invalid_toml_reaches_the_host_as_a_parse_error() {
+        let error = |source: &str| {
+            let output: serde_json::Value = serde_json::from_str(&process_impl(source)).unwrap();
+            output["error"].as_str().map(str::to_string)
+        };
+        for (invalid, line) in [
+            ("a = 1\nb = [1,,2]\n", 2),
+            ("a = 1\nb = \n", 2),
+            ("a = 1\na = 2\n", 2),
+            ("d = 2026-13-01\n", 1),
+            ("a = \"\\q\"\n", 1),
+        ] {
+            let message = error(invalid).unwrap_or_default();
+            let start = format!("Invalid TOML on line {line}: ");
+            assert!(message.starts_with(&start), "{invalid:?}: {message}");
+        }
+        for valid in [
+            DEFAULT_NEW,
+            "",
+            "# note\n",
+            "a = [\n  1, # one\n  2,\n]\n",
+            "a = { b = 1 }\n[x.y]\nz = 2026-12-01\n",
+            "a = \"\"\"one \\  \n  two\"\"\"\n",
+        ] {
+            assert_eq!(error(valid), None, "{valid:?}");
+        }
+        // The string above still shows an edit.
+        let hash = |source: &str| {
+            let root: SemanticNode = serde_json::from_str(&process_impl(source)).unwrap();
+            root.structural_hash
+        };
+        assert_ne!(
+            hash("a = \"\"\"one \\  \n  two\"\"\"\n"),
+            hash("a = \"\"\"one \\  \n  six\"\"\"\n")
         );
     }
 }
